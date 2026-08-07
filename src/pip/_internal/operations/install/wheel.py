@@ -414,6 +414,69 @@ def _raise_for_invalid_entrypoint(specification: str, scripts_dir: str) -> None:
         )
 
 
+def _compile_bytecode(
+    source_paths: Iterable[str],
+) -> Generator[tuple[str, bool], None, None]:
+    paths = list(source_paths)
+    max_workers = min(8, len(paths), os.cpu_count() or 1)
+    if sys.platform != "win32" or len(paths) < 8 or max_workers < 2:
+        for path in paths:
+            yield path, compileall.compile_file(path, force=True, quiet=True)
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import ContextVar, copy_context
+    from io import StringIO
+
+    output_buffer: ContextVar[StringIO | None] = ContextVar(
+        "bytecode_compile_output", default=None
+    )
+    stdout = sys.stdout
+
+    class ThreadLocalOutput:
+        @property
+        def encoding(self) -> str:
+            return stdout.encoding
+
+        def write(self, text: str) -> int:
+            buffer = output_buffer.get()
+            return (buffer if buffer is not None else stdout).write(text)
+
+        def flush(self) -> None:
+            buffer = output_buffer.get()
+            (buffer if buffer is not None else stdout).flush()
+
+    def compile_file(path: str) -> tuple[bool | None, str, BaseException | None]:
+        buffer = StringIO()
+        token = output_buffer.set(buffer)
+        try:
+            try:
+                success = compileall.compile_file(path, force=True, quiet=True)
+            except BaseException as error:
+                return None, buffer.getvalue(), error
+        finally:
+            output_buffer.reset(token)
+        return success, buffer.getvalue(), None
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore")
+        with contextlib.redirect_stdout(ThreadLocalOutput()):
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(copy_context().run, compile_file, path)
+                    for path in paths
+                ]
+                for index, (path, future) in enumerate(zip(paths, futures)):
+                    success, output, error = future.result()
+                    sys.stdout.write(output)
+                    if error is not None:
+                        for pending in futures[index + 1 :]:
+                            pending.cancel()
+                        raise error
+                    assert success is not None
+                    yield path, success
+
+
 class PipScriptMaker(ScriptMaker):
     # Override distlib's default script template with one that
     # doesn't import `re` module, allowing scripts to load faster.
@@ -629,15 +692,17 @@ def _install_wheel(  # noqa: C901, PLR0915 function is too long
         ) as stdout:
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore")
-                for path in pyc_source_file_paths():
-                    success = compileall.compile_file(path, force=True, quiet=True)
-                    if success:
-                        pyc_path = pyc_output_path(path)
-                        assert os.path.exists(pyc_path)
-                        pyc_record_path = cast(
-                            "RecordPath", pyc_path.replace(os.path.sep, "/")
-                        )
-                        record_installed(pyc_record_path, pyc_path)
+                with contextlib.closing(
+                    _compile_bytecode(pyc_source_file_paths())
+                ) as bytecode_results:
+                    for path, success in bytecode_results:
+                        if success:
+                            pyc_path = pyc_output_path(path)
+                            assert os.path.exists(pyc_path)
+                            pyc_record_path = cast(
+                                "RecordPath", pyc_path.replace(os.path.sep, "/")
+                            )
+                            record_installed(pyc_record_path, pyc_path)
         logger.debug(stdout.getvalue())
 
     maker = PipScriptMaker(None, scheme.scripts)
