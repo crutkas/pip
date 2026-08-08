@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import os
 import pathlib
 import sys
 import textwrap
+import threading
+import warnings
 from email import message_from_string
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -650,6 +653,131 @@ class TestWheelHashCalculators:
         h, length = wheel.rehash(os.fspath(self.test_file))
         assert length == str(self.test_file_len)
         assert h == self.test_file_hash_encoded
+
+
+def test_compile_bytecode_serial(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    with patch.object(
+        wheel.compileall, "compile_file", side_effect=[True, False]
+    ) as compile_file:
+        results = list(wheel._compile_bytecode(["first.py", "second.py"]))
+
+    assert results == [("first.py", True), ("second.py", False)]
+    assert compile_file.call_args_list == [
+        call("first.py", force=True, quiet=True),
+        call("second.py", force=True, quiet=True),
+    ]
+
+
+def test_compile_bytecode_windows_small_wheel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    paths = [f"{index}.py" for index in range(7)]
+    with patch.object(
+        wheel.compileall, "compile_file", return_value=True
+    ) as compile_file:
+        results = list(wheel._compile_bytecode(paths))
+
+    assert results == [(path, True) for path in paths]
+    assert compile_file.call_args_list == [
+        call(path, force=True, quiet=True) for path in paths
+    ]
+
+
+def test_compile_bytecode_windows_parallel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    sources = [tmp_path / f"source-{index}.py" for index in range(8)]
+    for index, source in enumerate(sources):
+        source.write_text(f"value = {index}", encoding="utf-8")
+    sources[1].write_text("invalid syntax!", encoding="utf-8")
+    sources[5].write_text("also invalid syntax!", encoding="utf-8")
+
+    results = list(wheel._compile_bytecode(map(os.fspath, sources)))
+
+    assert results == [
+        (os.fspath(source), index not in (1, 5)) for index, source in enumerate(sources)
+    ]
+    output = capsys.readouterr().out
+    assert output.count("SyntaxError") == 2
+    assert output.index(os.fspath(sources[1])) < output.index(os.fspath(sources[5]))
+
+
+def test_compile_bytecode_windows_parallel_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    paths = [f"{index}.py" for index in range(8)]
+    warning_filters = list(warnings.filters)
+
+    def compile_file(path: str, *, force: bool, quiet: int) -> bool:
+        print(path)
+        if path == "3.py":
+            raise OSError("access denied")
+        return True
+
+    with (
+        patch.object(wheel.compileall, "compile_file", side_effect=compile_file),
+        pytest.raises(OSError, match="access denied"),
+    ):
+        list(wheel._compile_bytecode(paths))
+
+    assert not any(
+        thread.name.startswith("ThreadPoolExecutor") for thread in threading.enumerate()
+    )
+    assert capsys.readouterr().out.splitlines() == paths[:4]
+    assert warnings.filters == warning_filters
+
+
+def test_compile_bytecode_windows_parallel_compiles_once(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    paths = [f"{index}.py" for index in range(8)]
+    warning_filters = list(warnings.filters)
+
+    def compile_file(path: str, *, force: bool, quiet: bool) -> bool:
+        warnings.warn("ignored", SyntaxWarning, stacklevel=2)
+        print(path)
+        return path != "3.py"
+
+    with patch.object(
+        wheel.compileall, "compile_file", side_effect=compile_file
+    ) as mocked_compile_file:
+        results = list(wheel._compile_bytecode(paths))
+
+    assert results == [(path, path != "3.py") for path in paths]
+    assert mocked_compile_file.call_count == len(paths)
+    assert capsys.readouterr().out.splitlines() == paths
+    assert not recwarn
+    assert warnings.filters == warning_filters
+
+
+def test_compile_bytecode_windows_parallel_early_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    warning_filters = list(warnings.filters)
+    results = wheel._compile_bytecode(f"{index}.py" for index in range(8))
+
+    with (
+        patch.object(wheel.compileall, "compile_file", return_value=True),
+        contextlib.closing(results),
+    ):
+        assert next(results) == ("0.py", True)
+
+    assert not any(
+        thread.name.startswith("ThreadPoolExecutor") for thread in threading.enumerate()
+    )
+    assert warnings.filters == warning_filters
 
 
 def test_get_console_script_specs_replaces_python_version(
